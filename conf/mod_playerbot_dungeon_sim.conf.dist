@@ -110,6 +110,9 @@ PlayerbotDungeonSim.ReturnToCityOnEnd = 1
 #   tables (creature_loot_template). This is what makes a fresh 60 climb from
 #   greens -> dungeon blues -> tiers even if live looting was imperfect. Requires
 #   the playerbot_dungeon_progression table (sql/).
+#   Progression is gated at each expansion cap (60/70/80), not only at the
+#   server's global max level. Oversized pre-raid content such as 10-player UBRS
+#   uses the raid simulation timer but still belongs to the level-60 dungeon tier.
 #
 
 #
@@ -118,6 +121,16 @@ PlayerbotDungeonSim.ReturnToCityOnEnd = 1
 #        Default: 1
 #
 PlayerbotDungeonSim.AwardEnabled = 1
+
+#
+#    PlayerbotDungeonSim.AwardPrefixedBotsOnly
+#        Restrict the guaranteed bonus gear pool to characters on accounts whose
+#        username starts with AiPlayerbot.RandomBotAccountPrefix (normally
+#        "rndbot"). Every non-prefixed account keeps normal dungeon/raid loot but
+#        never receives these extra generated upgrades. Strongly recommended.
+#        Default: 1
+#
+PlayerbotDungeonSim.AwardPrefixedBotsOnly = 1
 
 #
 #    PlayerbotDungeonSim.AwardItemsPerRun
@@ -215,6 +228,54 @@ PlayerbotDungeonSim.LegendaryMinTier = 4
 #        Default: 70
 #
 PlayerbotDungeonSim.LegendaryMinItemLevel = 70
+
+#
+#   ---- player-led companion personal loot ----
+#   This is a completely separate reward lane for prefixed support-bot accounts
+#   present with a real player anywhere in the world, including dungeon and raid
+#   trash. It never adds to or removes from the corpse, master-loot window, or ordinary group rolls. Characters
+#   on normal/player-owned accounts receive only the normal shared loot.
+#
+
+#
+#    PlayerbotDungeonSim.PersonalLoot.Enable
+#        Give eligible prefixed-account support bots independent personal rolls
+#        when their real group kills a creature with a usable equipment drop.
+#        Default: 1
+#
+PlayerbotDungeonSim.PersonalLoot.Enable = 1
+
+#
+#    PlayerbotDungeonSim.PersonalLoot.ItemsPerKill
+#        Maximum usable upgrades each eligible support bot can receive from one
+#        creature. The private roll still uses that creature's real loot chances, so a bot
+#        may receive nothing. Default: 1
+#
+PlayerbotDungeonSim.PersonalLoot.ItemsPerKill = 1
+
+#
+#    PlayerbotDungeonSim.PersonalLoot.Range
+#        Maximum distance in yards from the dead boss for participation credit.
+#        Same-map/instance checking is inherent in the distance test.
+#        Default: 200
+#
+PlayerbotDungeonSim.PersonalLoot.Range = 200
+
+#
+#   ---- player-dispatched guild missions ----
+#   The Guild Bot Missions addon dispatches an idle tank/healer/3-DPS party
+#   made only from prefixed-account bots in the invoking player's guild.
+#   Missions persist in the characters database and award real dungeon
+#   boss-table upgrades when the bots return.
+#
+PlayerbotDungeonSim.GuildMissions.Enable = 1
+
+# Random mission duration bounds (default: two to five minutes).
+PlayerbotDungeonSim.GuildMissions.MinSeconds = 120
+PlayerbotDungeonSim.GuildMissions.MaxSeconds = 300
+
+# Maximum random usable upgrades awarded to each bot per completed mission.
+PlayerbotDungeonSim.GuildMissions.ItemsPerBot = 2
 
 #
 #    PlayerbotDungeonSim.AnnounceGeneralChat

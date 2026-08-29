@@ -1,0 +1,8 @@
+## Interface: 30300
+## Title: Guild Bot Missions
+## Notes: Dispatch prefixed guild bots on simulated dungeon gearing missions.
+## Author: mod-playerbot-dungeon-sim
+## Version: 1.0.0
+## SavedVariables: GuildBotMissionsDB
+
+GuildBotMissions.lua

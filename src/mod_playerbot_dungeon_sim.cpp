@@ -35,6 +35,7 @@
 #include "Group.h"
 #include "GroupMgr.h"
 #include "Map.h"
+#include "Creature.h"
 #include "DatabaseEnv.h"
 #include "DisableMgr.h"
 #include "ObjectMgr.h"
@@ -49,9 +50,11 @@
 #include "SharedDefines.h"
 #include "Timer.h"
 #include "WorldSession.h"
+#include "LootMgr.h"
 
 #include "Playerbots.h"
 #include "PlayerbotAI.h"
+#include "ChatHelper.h"
 #include "RandomPlayerbotMgr.h"
 #include "Channel.h"
 #include "ChannelMgr.h"
@@ -99,6 +102,7 @@ namespace PBDSim
 
     // ---- progression / gearing ----
     static bool     AwardEnabled = true;   // guaranteed gearing on completion
+    static bool     AwardPrefixedBotsOnly = true; // bonus pool never gears non-prefixed accounts
     static uint32   AwardItemsPerRun = 1;      // best upgrades granted per bot per run
     static bool     AwardEquip = true;   // auto-equip awarded upgrades
     static uint32   AwardGoldCopper = 50000;  // 5g per completed run
@@ -106,6 +110,17 @@ namespace PBDSim
     static uint32   LegendaryChance = 2000;   // 1-in-N legendary roll per completed run (0 = off)
     static uint32   LegendaryMinTier = 4;      // must be this deep in the raid ladder to be eligible
     static uint32   LegendaryMinItemLevel = 70;  // gear gate: avg equipped item level required
+
+    // ---- player-led companion personal loot ----
+    static bool     PersonalLootEnabled = true;
+    static uint32   PersonalLootItemsPerKill = 1;
+    static float    PersonalLootRange = 200.0f;
+
+    // ---- player-dispatched guild missions ----
+    static bool     GuildMissionsEnabled = true;
+    static uint32   GuildMissionMinSeconds = 120;
+    static uint32   GuildMissionMaxSeconds = 300;
+    static uint32   GuildMissionItemsPerBot = 2;
 
     // ---- raids / sim mode ----
     static uint32   SimDurationMinutes = 30;     // offscreen raid "run" length before award
@@ -168,6 +183,24 @@ namespace PBDSim
 
     static std::vector<Run> g_runs;
     static uint64 g_nextRunId = 1;
+    static std::unordered_set<uint32> g_prefixedBotAccounts;
+
+    struct GuildMission
+    {
+        uint64 id = 0;
+        uint32 ownerGuid = 0;
+        uint32 guildId = 0;
+        uint32 dungeonId = 0;
+        std::string dungeonName;
+        uint32 startedAt = 0;
+        uint32 endsAt = 0;
+        std::vector<uint32> members;
+        std::unordered_set<uint32> rewarded;
+    };
+
+    static std::vector<GuildMission> g_guildMissions;
+    static bool g_guildMissionsLoaded = false;
+    static uint32 g_missionSerial = 1;
 
     // A live online candidate, classified by its REAL playerbots role.
     struct Cand
@@ -257,8 +290,6 @@ namespace PBDSim
     }
 
     static bool IsMapAvailable(uint32 mapId);  // defined below; used by LoadTemplates
-    static uint32 MaxPlayerLevel();            // defined below; used by AdvanceProgression
-
     static std::vector<DungeonTemplate> LoadTemplates(uint8 level, bool isRaid, std::vector<uint32> const& mapFilter)
     {
         std::vector<DungeonTemplate> out;
@@ -269,8 +300,6 @@ namespace PBDSim
         q += isRaid ? "1" : "0";
         q += " AND min_level <= " + std::to_string(uint32(level));
         q += " AND max_level >= " + std::to_string(uint32(level));
-        if (!isRaid)
-            q += " AND group_size <= 5";
         if (!mapFilter.empty())
         {
             q += " AND map_id IN (";
@@ -425,11 +454,13 @@ namespace PBDSim
         ++p.clearsInTier;
         if (p.clearsInTier >= ClearsToAdvanceTier)
         {
-            // The raid ladder is endgame: only climb past the dungeon tier once the
-            // bot is actually at max level. A leveling bot keeps banking dungeon
-            // clears but won't phantom-advance into raids it can't do yet, so its
-            // raid progression genuinely begins at cap (and takes time from there).
-            if (botLevel >= MaxPlayerLevel())
+            // Each expansion is its own endgame. Do not compare against the
+            // server's global max level here: on a Wrath core that would strand
+            // level-60 bots in Vanilla dungeons until they reached 80. Reaching
+            // the progression row's cap (60, then 70, then 80) unlocks that
+            // expansion's next tier; leveling past it resets the row in
+            // LoadProgression.
+            if (botLevel >= p.levelCap)
             {
                 ++p.tier;
                 p.clearsInTier = 0;
@@ -559,7 +590,7 @@ namespace PBDSim
         return false;
     }
 
-    static bool GiveItem(Player* bot, uint32 itemId)
+    static bool GiveItem(Player* bot, uint32 itemId, bool soulbound = false)
     {
         ItemPosCountVec dest;
         if (bot->CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, itemId, 1) != EQUIP_ERR_OK)
@@ -567,6 +598,8 @@ namespace PBDSim
         Item* item = bot->StoreNewItem(dest, itemId, true);
         if (!item)
             return false;
+        if (soulbound)
+            item->SetBinding(true);
         bot->SendNewItem(item, 1, true, false);
         if (AwardEquip)
         {
@@ -580,9 +613,120 @@ namespace PBDSim
         return true;
     }
 
-    static uint32 MaxPlayerLevel()
+    static bool IsPrefixedBotAccount(Player* player)
     {
-        return sWorld->getIntConfig(CONFIG_MAX_PLAYER_LEVEL);
+        WorldSession* session = player ? player->GetSession() : nullptr;
+        return session && g_prefixedBotAccounts.count(session->GetAccountId()) != 0;
+    }
+
+    // The guaranteed reward pool is separate from ordinary corpse/chest loot.
+    // By default it belongs only to accounts whose username begins with
+    // AiPlayerbot.RandomBotAccountPrefix. This is deliberately broader and more
+    // stable than IsRandomBot: a prefixed account qualifies even when it is not
+    // currently assigned to the online random-bot rotation.
+    static bool EligibleForBonusGear(Player* bot)
+    {
+        if (!bot || !GET_PLAYERBOT_AI(bot) || IsSelfBot(bot))
+            return false;
+        return !AwardPrefixedBotsOnly || IsPrefixedBotAccount(bot);
+    }
+
+    // True when a real/player-owned account character is participating in this
+    // group. Random-account support bots do not count. This keeps the personal
+    // boss pool specific to player-led dungeon/raid groups and prevents an
+    // autonomous all-random-bot clear from receiving a second set of rewards.
+    static bool HasPlayerAccountParticipant(Group* group, Creature* creature)
+    {
+        if (!group || !creature)
+            return false;
+        for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
+        {
+            Player* member = ref->GetSource();
+            if (!member || !member->IsInWorld() || !member->IsWithinDistInMap(creature, PersonalLootRange))
+                continue;
+            if (!IsPrefixedBotAccount(member))
+                return true;
+        }
+        return false;
+    }
+
+    static void NotifyPersonalLoot(Group* group, Creature* creature, Player* bot, ItemTemplate const* item)
+    {
+        if (!group || !creature || !bot || !item)
+            return;
+
+        std::string const itemLink = ChatHelper::FormatItem(item);
+        for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
+        {
+            Player* member = ref->GetSource();
+            if (!member || !member->GetSession() || IsPrefixedBotAccount(member))
+                continue;
+            ChatHandler(member->GetSession()).PSendSysMessage(
+                "|cff00ff00Companion loot:|r {} received {} from {}.",
+                bot->GetName(), itemLink, creature->GetName());
+        }
+    }
+
+    // Roll a creature's normal loot template into a temporary, private
+    // Loot object for one support bot. Nothing here touches creature->loot, group
+    // rolls, master loot, or the loot window seen by player-account characters.
+    static void AwardPersonalCreatureLoot(Player* bot, Creature* creature, Group* group)
+    {
+        if (!bot || !creature || !EligibleForBonusGear(bot))
+            return;
+
+        uint32 const lootId = creature->GetCreatureTemplate()->lootid;
+        if (!lootId)
+            return;
+
+        Loot personal;
+        if (!personal.FillLoot(lootId, LootTemplates_Creature, bot, true, true,
+                creature->GetLootMode(), creature))
+            return;
+
+        std::vector<uint32> upgrades;
+        for (LootItem const& rolled : personal.items)
+        {
+            ItemTemplate const* item = sObjectMgr->GetItemTemplate(rolled.itemid);
+            if (item && item->Quality >= ITEM_QUALITY_UNCOMMON &&
+                ItemUsableBy(bot, item) && ItemIsUpgrade(bot, item))
+                upgrades.push_back(rolled.itemid);
+        }
+
+        uint32 awarded = 0;
+        while (!upgrades.empty() && awarded < PersonalLootItemsPerKill)
+        {
+            size_t const pick = urand(0, uint32(upgrades.size() - 1));
+            uint32 const itemId = upgrades[pick];
+            upgrades.erase(upgrades.begin() + pick);
+            if (!GiveItem(bot, itemId, true))
+                continue;
+            ++awarded;
+            ItemTemplate const* item = sObjectMgr->GetItemTemplate(itemId);
+            NotifyPersonalLoot(group, creature, bot, item);
+            LOG_INFO("module", "[DungeonSim] Companion loot: {} received item {} from {} ({}).",
+                bot->GetName(), itemId, creature->GetName(), creature->GetEntry());
+        }
+    }
+
+    static void AwardGroupPersonalLoot(Player* creditedPlayer, Creature* creature)
+    {
+        if (!PersonalLootEnabled || !creditedPlayer || !creature)
+            return;
+
+        Group* group = creditedPlayer->GetGroup();
+        if (!group || !HasPlayerAccountParticipant(group, creature))
+            return;
+
+        for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
+        {
+            Player* member = ref->GetSource();
+            if (!member || !member->IsInWorld())
+                continue;
+            if (!member->IsWithinDistInMap(creature, PersonalLootRange))
+                continue;
+            AwardPersonalCreatureLoot(member, creature, group);
+        }
     }
 
     // Average item level across equipped gear — the "gear gate" measure.
@@ -611,9 +755,9 @@ namespace PBDSim
     {
         if (!LegendaryChance || !bot)
             return 0;
-        if (bot->GetLevel() < MaxPlayerLevel())                      // level gate
-            return 0;
         Progression const prog = LoadProgression(bot->GetGUID().GetCounter(), bot->GetLevel());
+        if (bot->GetLevel() < prog.levelCap)                         // expansion-cap gate
+            return 0;
         if (prog.tier < LegendaryMinTier)                            // raid-progression gate
             return 0;
         if (AverageEquipItemLevel(bot) < LegendaryMinItemLevel)      // gear gate
@@ -654,6 +798,8 @@ namespace PBDSim
             Player* m = ObjectAccessor::FindPlayer(g);
             if (!m || !m->IsInWorld())
                 continue;
+            if (!EligibleForBonusGear(m))
+                continue;
 
             // Award up to N best distinct upgrades from this dungeon's drops.
             std::unordered_set<uint32> awarded;
@@ -687,6 +833,259 @@ namespace PBDSim
 
         LOG_INFO("module", "[DungeonSim] Run #{} {}: awarded boss loot + progression to party.",
             run.id, run.name);
+    }
+
+    static bool AwardGuildMissionMember(GuildMission const& mission, Player* bot)
+    {
+        if (!bot || !EligibleForBonusGear(bot))
+            return false;
+
+        std::vector<uint32> pool;
+        for (uint32 boss : LoadDungeonBossEntries(mission.dungeonId))
+        {
+            std::vector<uint32> drops = LoadBossLoot(boss);
+            pool.insert(pool.end(), drops.begin(), drops.end());
+        }
+        std::sort(pool.begin(), pool.end());
+        pool.erase(std::unique(pool.begin(), pool.end()), pool.end());
+
+        uint32 awarded = 0;
+        std::unordered_set<uint32> used;
+        while (awarded < GuildMissionItemsPerBot)
+        {
+            std::vector<uint32> upgrades;
+            for (uint32 itemId : pool)
+            {
+                if (used.count(itemId))
+                    continue;
+                ItemTemplate const* item = sObjectMgr->GetItemTemplate(itemId);
+                if (item && ItemUsableBy(bot, item) && ItemIsUpgrade(bot, item))
+                    upgrades.push_back(itemId);
+            }
+            if (upgrades.empty())
+                break;
+            uint32 const itemId = upgrades[urand(0, uint32(upgrades.size() - 1))];
+            used.insert(itemId);
+            if (GiveItem(bot, itemId))
+                ++awarded;
+        }
+
+        if (AwardGoldCopper)
+            bot->ModifyMoney(int32(AwardGoldCopper));
+        AdvanceProgression(bot->GetGUID().GetCounter(), bot->GetLevel());
+        LOG_INFO("module", "[DungeonSim] Guild mission #{}: {} returned from {} with {} upgrade(s).",
+            mission.id, bot->GetName(), mission.dungeonName, awarded);
+        return true;
+    }
+
+    static void SaveGuildMission(GuildMission const& mission, uint8 state)
+    {
+        std::string dungeonName = mission.dungeonName;
+        CharacterDatabase.EscapeString(dungeonName);
+        CharacterDatabase.Execute(
+            "REPLACE INTO playerbot_guild_mission "
+            "(id, owner_guid, guild_id, dungeon_template_id, dungeon_name, state, started_at, ends_at, completed_at) "
+            "VALUES ({}, {}, {}, {}, '{}', {}, {}, {}, {})",
+            mission.id, mission.ownerGuid, mission.guildId, mission.dungeonId, dungeonName,
+            uint32(state), mission.startedAt, mission.endsAt,
+            state == 1 ? uint32(GameTime::GetGameTime().count()) : 0u);
+    }
+
+    static void SaveGuildMissionMember(uint64 missionId, uint32 guid, uint8 role, bool rewarded)
+    {
+        CharacterDatabase.Execute(
+            "REPLACE INTO playerbot_guild_mission_member (mission_id, guid, role, rewarded) "
+            "VALUES ({}, {}, {}, {})", missionId, guid, uint32(role), rewarded ? 1u : 0u);
+    }
+
+    static bool BotInGuildMission(uint32 guid)
+    {
+        for (GuildMission const& mission : g_guildMissions)
+            if (std::find(mission.members.begin(), mission.members.end(), guid) != mission.members.end())
+                return true;
+        return false;
+    }
+
+    static void LoadGuildMissions()
+    {
+        if (g_guildMissionsLoaded)
+            return;
+        g_guildMissionsLoaded = true;
+        QueryResult rows = CharacterDatabase.Query(
+            "SELECT id, owner_guid, guild_id, dungeon_template_id, dungeon_name, started_at, ends_at "
+            "FROM playerbot_guild_mission WHERE state = 0");
+        if (!rows)
+            return;
+        do
+        {
+            Field* f = rows->Fetch();
+            GuildMission mission;
+            mission.id = f[0].Get<uint64>();
+            mission.ownerGuid = f[1].Get<uint32>();
+            mission.guildId = f[2].Get<uint32>();
+            mission.dungeonId = f[3].Get<uint32>();
+            mission.dungeonName = f[4].Get<std::string>();
+            mission.startedAt = f[5].Get<uint32>();
+            mission.endsAt = f[6].Get<uint32>();
+            QueryResult members = CharacterDatabase.Query(
+                "SELECT guid, rewarded FROM playerbot_guild_mission_member WHERE mission_id = {}", mission.id);
+            if (members)
+            {
+                do
+                {
+                    uint32 const guid = members->Fetch()[0].Get<uint32>();
+                    mission.members.push_back(guid);
+                    if (members->Fetch()[1].Get<uint8>())
+                        mission.rewarded.insert(guid);
+                    else
+                        BotActivity::Reserve(guid);
+                } while (members->NextRow());
+            }
+            if (!mission.members.empty())
+                g_guildMissions.push_back(std::move(mission));
+        } while (rows->NextRow());
+    }
+
+    static void TickGuildMissions()
+    {
+        uint32 const now = uint32(GameTime::GetGameTime().count());
+        for (GuildMission& mission : g_guildMissions)
+        {
+            if (now < mission.endsAt)
+                continue;
+            for (uint32 guid : mission.members)
+            {
+                if (mission.rewarded.count(guid))
+                    continue;
+                Player* bot = ObjectAccessor::FindPlayer(ObjectGuid::Create<HighGuid::Player>(guid));
+                if (!bot || !bot->IsInWorld())
+                    continue; // persistent mission waits to deliver when the bot returns online
+                if (AwardGuildMissionMember(mission, bot))
+                {
+                    mission.rewarded.insert(guid);
+                    SaveGuildMissionMember(mission.id, guid, 0, true);
+                    BotActivity::Release(guid);
+                }
+            }
+            if (mission.rewarded.size() == mission.members.size())
+                SaveGuildMission(mission, 1);
+        }
+        g_guildMissions.erase(std::remove_if(g_guildMissions.begin(), g_guildMissions.end(),
+            [](GuildMission const& m) { return m.rewarded.size() == m.members.size(); }), g_guildMissions.end());
+    }
+
+    static bool LoadMissionDungeon(uint32 id, DungeonTemplate& out)
+    {
+        QueryResult row = WorldDatabase.Query(
+            "SELECT id, name, map_id, min_level, max_level, group_size, entrance_x, entrance_y, entrance_z, entrance_o "
+            "FROM playerbot_dungeon_template WHERE id = {} AND is_raid = 0 LIMIT 1", id);
+        if (!row)
+            return false;
+        Field* f = row->Fetch();
+        out.id = f[0].Get<uint32>();
+        out.name = f[1].Get<std::string>();
+        out.mapId = f[2].Get<uint32>();
+        out.minLevel = f[3].Get<uint8>();
+        out.maxLevel = f[4].Get<uint8>();
+        out.groupSize = f[5].Get<uint8>();
+        out.ex = f[6].Get<float>(); out.ey = f[7].Get<float>();
+        out.ez = f[8].Get<float>(); out.eo = f[9].Get<float>();
+        return IsMapAvailable(out.mapId);
+    }
+
+    static bool StartGuildMission(Player* owner, uint32 dungeonId, GuildMission& created, std::string& error)
+    {
+        if (!GuildMissionsEnabled)
+        {
+            error = "Guild missions are disabled.";
+            return false;
+        }
+        if (!owner || !owner->GetGuildId())
+        {
+            error = "You must be in a guild.";
+            return false;
+        }
+
+        DungeonTemplate dungeon;
+        if (!LoadMissionDungeon(dungeonId, dungeon))
+        {
+            error = "Unknown or disabled dungeon.";
+            return false;
+        }
+
+        std::vector<Cand> eligible;
+        std::shared_lock<std::shared_mutex> lock(*HashMapHolder<Player>::GetLock());
+        for (auto const& pair : ObjectAccessor::GetPlayers())
+        {
+            Player* bot = pair.second;
+            if (!bot || bot->GetGuildId() != owner->GetGuildId() || !IsPrefixedBotAccount(bot))
+                continue;
+            if (!GET_PLAYERBOT_AI(bot) || IsSelfBot(bot) || !IsBotFree(bot))
+                continue;
+            if (BotInGuildMission(bot->GetGUID().GetCounter()))
+                continue;
+            if (bot->GetLevel() < dungeon.minLevel || bot->GetLevel() > dungeon.maxLevel)
+                continue;
+            Cand c;
+            c.player = bot;
+            c.guid = bot->GetGUID();
+            c.level = bot->GetLevel();
+            c.team = uint8(bot->GetTeamId());
+            c.tank = PlayerbotAI::IsTank(bot);
+            c.heal = PlayerbotAI::IsHeal(bot);
+            eligible.push_back(c);
+        }
+        lock.unlock();
+
+        Cand* tank = nullptr;
+        Cand* healer = nullptr;
+        for (Cand& c : eligible)
+            if (!tank && c.tank)
+                tank = &c;
+        for (Cand& c : eligible)
+            if (&c != tank && !healer && c.heal)
+                healer = &c;
+        if (!tank || !healer)
+        {
+            error = "Need an idle eligible tank and healer in your guild.";
+            return false;
+        }
+
+        std::vector<Cand*> party = { tank, healer };
+        for (Cand& c : eligible)
+        {
+            if (party.size() >= 5)
+                break;
+            if (&c != tank && &c != healer)
+                party.push_back(&c);
+        }
+        if (party.size() < 5)
+        {
+            error = "Need five idle eligible guild bots in the dungeon's level range.";
+            return false;
+        }
+
+        uint32 const now = uint32(GameTime::GetGameTime().count());
+        created.id = uint64(now) * 1000u + g_missionSerial++;
+        created.ownerGuid = owner->GetGUID().GetCounter();
+        created.guildId = owner->GetGuildId();
+        created.dungeonId = dungeon.id;
+        created.dungeonName = dungeon.name;
+        created.startedAt = now;
+        created.endsAt = now + urand(GuildMissionMinSeconds, GuildMissionMaxSeconds);
+        SaveGuildMission(created, 0);
+        for (Cand* c : party)
+        {
+            uint32 const guid = c->guid.GetCounter();
+            uint8 const role = c == tank ? 1 : c == healer ? 2 : 3;
+            created.members.push_back(guid);
+            SaveGuildMissionMember(created.id, guid, role, false);
+            BotActivity::Reserve(guid);
+        }
+        g_guildMissions.push_back(created);
+        LOG_INFO("module", "[DungeonSim] Guild mission #{} dispatched to {} by {} (guild {}, {} seconds).",
+            created.id, created.dungeonName, owner->GetName(), created.guildId, created.endsAt - now);
+        return true;
     }
 
     static void ReserveRunBots(Run const& run)
@@ -804,7 +1203,7 @@ namespace PBDSim
         return true;
     }
 
-    static bool SelectContentForBot(Player* tank, DungeonTemplate& out, bool& isRaid)
+    static bool SelectContentForBot(Player* tank, DungeonTemplate& out, bool& isSim)
     {
         Progression const prog = LoadProgression(tank->GetGUID().GetCounter(), tank->GetLevel());
         std::vector<ContentStage> const& ladder = Ladder(prog.levelCap);
@@ -818,21 +1217,30 @@ namespace PBDSim
             stage = ladder.front();   // not attuned -> keep running dungeons
 
         std::vector<DungeonTemplate> pool = LoadTemplates(tank->GetLevel(), stage.isRaid, stage.mapIds);
-        isRaid = stage.isRaid;
+        isSim = stage.isRaid;
         if (pool.empty() && stage.isRaid)
         {
             pool = LoadTemplates(tank->GetLevel(), false, {});   // fall back to dungeons
-            isRaid = false;
+            isSim = false;
         }
         if (pool.empty())
             return false;
 
-        if (!isRaid)
+        if (!isSim)
         {
             // Route by faction bias for 5-mans (RFC Horde-only, DM Alliance-favored,
             // SFK/WC Horde-favored, rest 50/50). If nothing is faction-appropriate,
             // no dungeon this pick.
-            return PickDungeonByFaction(pool, tank->GetTeamId(), out);
+            if (!PickDungeonByFaction(pool, tank->GetTeamId(), out))
+                return false;
+
+            // Classic UBRS is a 10-player pre-raid instance. A normal Group
+            // cannot carry that roster and dungeon-clear is intentionally a
+            // 5-man driver, so use the same offscreen completion path as raids.
+            // Keeping UBRS in the dungeon tier means fresh 60s can receive its
+            // real boss-table upgrades before they unlock Molten Core.
+            isSim = out.groupSize > 5;
+            return true;
         }
         out = pool[urand(0, uint32(pool.size() - 1))];   // raids: both factions run them
         return true;
@@ -1112,18 +1520,19 @@ namespace PBDSim
         Cand* tank = tanks[urand(0, uint32(tanks.size() - 1))];
 
         DungeonTemplate content;
-        bool isRaid = false;
-        if (!SelectContentForBot(tank->player, content, isRaid))
+        bool isSim = false;
+        if (!SelectContentForBot(tank->player, content, isSim))
             return false;
 
         uint8 need = content.groupSize ? content.groupSize : uint8(5);
 
         std::vector<Cand*> chosen = BuildRoster(cands, tank, need);
 
-        if (isRaid)
+        if (isSim)
         {
-            // Raids (20/40-man) run in sim: gather what of the "guild" is online,
-            // down to MinGroupSize. No teleport, so a partial roster is fine.
+            // Raids and oversized pre-raid instances (notably 10-player UBRS)
+            // run in sim: gather what of the "guild" is online, down to
+            // MinGroupSize. No teleport, so a partial roster is fine.
             if (chosen.size() < MinGroupSize)
                 return false;
             return FormSimRun(chosen, content);
@@ -1308,6 +1717,33 @@ namespace PBDSim
             [](Run const& r) { return r.id == 0; }), g_runs.end());
     }
 
+    static void LoadPrefixedBotAccounts()
+    {
+        g_prefixedBotAccounts.clear();
+        std::string const prefix = sConfigMgr->GetOption<std::string>(
+            "AiPlayerbot.RandomBotAccountPrefix", "rndbot");
+        if (prefix.empty())
+        {
+            LOG_WARN("module", "[DungeonSim] AiPlayerbot.RandomBotAccountPrefix is empty; "
+                "support-bot personal loot will match no accounts.");
+            return;
+        }
+
+        // Match playerbots' own account discovery rule. Cache ids once rather
+        // than querying the login database for every bot on every boss kill.
+        QueryResult accounts = LoginDatabase.Query(
+            "SELECT id FROM account WHERE username LIKE '{}%%' ORDER BY id", prefix);
+        if (accounts)
+        {
+            do
+            {
+                g_prefixedBotAccounts.insert(accounts->Fetch()[0].Get<uint32>());
+            } while (accounts->NextRow());
+        }
+        LOG_INFO("module", "[DungeonSim] Loaded {} support-bot accounts with prefix '{}'.",
+            g_prefixedBotAccounts.size(), prefix);
+    }
+
     static void LoadConfig()
     {
         Enable = sConfigMgr->GetOption<bool>("PlayerbotDungeonSim.Enable", true);
@@ -1324,6 +1760,7 @@ namespace PBDSim
         ReturnToCityOnEnd = sConfigMgr->GetOption<bool>("PlayerbotDungeonSim.ReturnToCityOnEnd", true);
 
         AwardEnabled = sConfigMgr->GetOption<bool>("PlayerbotDungeonSim.AwardEnabled", true);
+        AwardPrefixedBotsOnly = sConfigMgr->GetOption<bool>("PlayerbotDungeonSim.AwardPrefixedBotsOnly", true);
         AwardItemsPerRun = sConfigMgr->GetOption<uint32>("PlayerbotDungeonSim.AwardItemsPerRun", 1);
         AwardEquip = sConfigMgr->GetOption<bool>("PlayerbotDungeonSim.AwardEquip", true);
         AwardGoldCopper = sConfigMgr->GetOption<uint32>("PlayerbotDungeonSim.AwardGoldCopper", 50000);
@@ -1331,6 +1768,20 @@ namespace PBDSim
         LegendaryChance = sConfigMgr->GetOption<uint32>("PlayerbotDungeonSim.LegendaryChance", 2000);
         LegendaryMinTier = sConfigMgr->GetOption<uint32>("PlayerbotDungeonSim.LegendaryMinTier", 4);
         LegendaryMinItemLevel = sConfigMgr->GetOption<uint32>("PlayerbotDungeonSim.LegendaryMinItemLevel", 70);
+
+        PersonalLootEnabled = sConfigMgr->GetOption<bool>("PlayerbotDungeonSim.PersonalLoot.Enable", true);
+        PersonalLootItemsPerKill = sConfigMgr->GetOption<uint32>("PlayerbotDungeonSim.PersonalLoot.ItemsPerKill",
+            sConfigMgr->GetOption<uint32>("PlayerbotDungeonSim.PersonalLoot.ItemsPerBoss", 1));
+        PersonalLootRange = sConfigMgr->GetOption<float>("PlayerbotDungeonSim.PersonalLoot.Range", 200.0f);
+
+        LoadPrefixedBotAccounts();
+
+        GuildMissionsEnabled = sConfigMgr->GetOption<bool>("PlayerbotDungeonSim.GuildMissions.Enable", true);
+        GuildMissionMinSeconds = sConfigMgr->GetOption<uint32>("PlayerbotDungeonSim.GuildMissions.MinSeconds", 120);
+        GuildMissionMaxSeconds = sConfigMgr->GetOption<uint32>("PlayerbotDungeonSim.GuildMissions.MaxSeconds", 300);
+        GuildMissionItemsPerBot = sConfigMgr->GetOption<uint32>("PlayerbotDungeonSim.GuildMissions.ItemsPerBot", 2);
+        if (GuildMissionMaxSeconds < GuildMissionMinSeconds)
+            GuildMissionMaxSeconds = GuildMissionMinSeconds;
 
         SimDurationMinutes = sConfigMgr->GetOption<uint32>("PlayerbotDungeonSim.SimDurationMinutes", 30);
         RequireRealAttunement = sConfigMgr->GetOption<bool>("PlayerbotDungeonSim.RequireRealAttunement", false);
@@ -1370,6 +1821,16 @@ public:
     void OnUpdate(uint32 diff) override
     {
         using namespace PBDSim;
+        if (GuildMissionsEnabled)
+        {
+            LoadGuildMissions();
+            _missionMs += diff;
+            if (_missionMs >= IN_MILLISECONDS)
+            {
+                _missionMs = 0;
+                TickGuildMissions();
+            }
+        }
         if (!Enable)
             return;
 
@@ -1399,6 +1860,7 @@ public:
 private:
     uint32 _startupMs = 0;
     uint32 _formMs = 0;
+    uint32 _missionMs = 0;
 };
 
 // ================================================================== commands
@@ -1409,8 +1871,16 @@ public:
 
     ChatCommandTable GetCommands() const override
     {
+        static ChatCommandTable mission =
+        {
+            { "roster",   HandleMissionRoster,   SEC_PLAYER, Console::No },
+            { "dungeons", HandleMissionDungeons, SEC_PLAYER, Console::No },
+            { "send",     HandleMissionSend,     SEC_PLAYER, Console::No },
+            { "status",   HandleMissionStatus,   SEC_PLAYER, Console::No },
+        };
         static ChatCommandTable sub =
         {
+            { "mission", mission },
             { "status", HandleStatus, SEC_GAMEMASTER, Console::Yes },
             { "start",  HandleStart,  SEC_GAMEMASTER, Console::Yes },
             { "stop",   HandleStop,   SEC_GAMEMASTER, Console::Yes },
@@ -1418,6 +1888,94 @@ public:
         };
         static ChatCommandTable root = { { "dngsim", sub } };
         return root;
+    }
+
+    static bool HandleMissionRoster(ChatHandler* handler)
+    {
+        using namespace PBDSim;
+        Player* owner = handler->GetPlayer();
+        if (!owner || !owner->GetGuildId())
+        {
+            handler->SendSysMessage("GBM|ERROR|You must be in a guild.");
+            return true;
+        }
+        handler->SendSysMessage("GBM|ROSTER_BEGIN");
+        uint32 count = 0;
+        std::shared_lock<std::shared_mutex> lock(*HashMapHolder<Player>::GetLock());
+        for (auto const& pair : ObjectAccessor::GetPlayers())
+        {
+            Player* bot = pair.second;
+            if (!bot || bot->GetGuildId() != owner->GetGuildId() || !IsPrefixedBotAccount(bot))
+                continue;
+            PlayerbotAI* ai = GET_PLAYERBOT_AI(bot);
+            if (!ai || IsSelfBot(bot))
+                continue;
+            char const* role = PlayerbotAI::IsTank(bot) ? "tank" : PlayerbotAI::IsHeal(bot) ? "healer" : "dps";
+            bool const busy = !IsBotFree(bot) || BotInGuildMission(bot->GetGUID().GetCounter());
+            handler->PSendSysMessage("GBM|ROSTER|{}|{}|{}|{}", bot->GetName(), uint32(bot->GetLevel()), role,
+                busy ? "busy" : "ready");
+            ++count;
+        }
+        handler->PSendSysMessage("GBM|ROSTER_END|{}", count);
+        return true;
+    }
+
+    static bool HandleMissionDungeons(ChatHandler* handler)
+    {
+        QueryResult rows = WorldDatabase.Query(
+            "SELECT id, name, min_level, max_level FROM playerbot_dungeon_template "
+            "WHERE is_raid = 0 AND max_level = 60 AND min_level >= 52 ORDER BY target_level, id");
+        uint32 count = 0;
+        if (rows)
+        {
+            do
+            {
+                Field* f = rows->Fetch();
+                handler->PSendSysMessage("GBM|DUNGEON|{}|{}|{}|{}", f[0].Get<uint32>(),
+                    f[1].Get<std::string>(), uint32(f[2].Get<uint8>()), uint32(f[3].Get<uint8>()));
+                ++count;
+            } while (rows->NextRow());
+        }
+        handler->PSendSysMessage("GBM|DUNGEON_END|{}", count);
+        return true;
+    }
+
+    static bool HandleMissionSend(ChatHandler* handler, uint32 dungeonId)
+    {
+        using namespace PBDSim;
+        GuildMission mission;
+        std::string error;
+        if (!StartGuildMission(handler->GetPlayer(), dungeonId, mission, error))
+        {
+            handler->PSendSysMessage("GBM|ERROR|{}", error);
+            return true;
+        }
+        handler->PSendSysMessage("GBM|DISPATCHED|{}|{}|{}|{}", mission.id, mission.dungeonName,
+            mission.endsAt, uint32(mission.members.size()));
+        return true;
+    }
+
+    static bool HandleMissionStatus(ChatHandler* handler)
+    {
+        using namespace PBDSim;
+        Player* owner = handler->GetPlayer();
+        handler->SendSysMessage("GBM|MISSION_BEGIN");
+        uint32 count = 0;
+        uint32 const now = uint32(GameTime::GetGameTime().count());
+        if (owner)
+        {
+            for (GuildMission const& mission : g_guildMissions)
+            {
+                if (mission.guildId != owner->GetGuildId())
+                    continue;
+                handler->PSendSysMessage("GBM|MISSION|{}|{}|{}|{}|{}", mission.id, mission.dungeonName,
+                    mission.endsAt > now ? mission.endsAt - now : 0,
+                    uint32(mission.rewarded.size()), uint32(mission.members.size()));
+                ++count;
+            }
+        }
+        handler->PSendSysMessage("GBM|MISSION_END|{}", count);
+        return true;
     }
 
     static bool HandleStatus(ChatHandler* handler)
@@ -1526,11 +2084,31 @@ public:
     }
 };
 
+// Separate personal-loot lane for prefixed-account support bots participating in
+// a player-led dungeon or raid. The normal boss loot and group loot method are
+// deliberately untouched.
+class PlayerbotDungeonSimPersonalLootScript : public PlayerScript
+{
+public:
+    PlayerbotDungeonSimPersonalLootScript() : PlayerScript("PlayerbotDungeonSimPersonalLootScript") { }
+
+    void OnPlayerCreatureKill(Player* killer, Creature* killed) override
+    {
+        PBDSim::AwardGroupPersonalLoot(killer, killed);
+    }
+
+    void OnPlayerCreatureKilledByPet(Player* owner, Creature* killed) override
+    {
+        PBDSim::AwardGroupPersonalLoot(owner, killed);
+    }
+};
+
 // ==================================================================== loader
 void AddSC_mod_playerbot_dungeon_sim()
 {
     new PlayerbotDungeonSimWorldScript();
     new PlayerbotDungeonSimCommandScript();
+    new PlayerbotDungeonSimPersonalLootScript();
 }
 
 // mod-playerbot-dungeon-sim -> Addmod_playerbot_dungeon_simScripts (called by the
