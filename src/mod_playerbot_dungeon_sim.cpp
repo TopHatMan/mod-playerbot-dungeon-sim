@@ -77,9 +77,8 @@ namespace DungeonClearControl
 #include <unordered_set>
 #include <vector>
 
-// Shared cross-module bot-activity reservation (header-only; see the header).
-// mod-playerbot-world-pvp includes an identical copy, so the two mods coordinate
-// through one shared registry with no link dependency between them.
+// Canonical reservation bus is BotActivityMgr in mod-playerbots.
+// This header is a compatibility shim (Owner::DungeonSim).
 #include "BotActivityRegistry.h"
 
 using namespace Acore::ChatCommands;
@@ -112,6 +111,9 @@ namespace PBDSim
     static uint32   LegendaryMinItemLevel = 70;  // gear gate: avg equipped item level required
 
     // ---- player-led companion personal loot ----
+    // GEAR LANE: bots grouped WITH a real player. Do not merge with the
+    // autonomous dungeon-sim completion awards below. See
+    // mod-playerbots/docs/TAKEOVER.md and BotGearLane.
     static bool     PersonalLootEnabled = true;
     static uint32   PersonalLootItemsPerKill = 1;
     static float    PersonalLootRange = 200.0f;
@@ -242,7 +244,7 @@ namespace PBDSim
         if (InAnyRun(p->GetGUID()))
             return false;
         if (BotActivity::IsReserved(p->GetGUID().GetCounter()))
-            return false;   // busy in a world-PvP event
+            return false;   // busy: player-group, pvp-life, another run, etc.
         return true;
     }
 
